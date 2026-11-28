@@ -2,7 +2,7 @@ import argparse
 from http.server import ThreadingHTTPServer
 
 from common import DomainError, RequestHandler, database
-from desk.card import initialize_cards, load_card
+from desk.card import close_card, initialize_cards, load_card, reopen_card
 from desk.outcomes import initialize_actions, read_card_status
 from desk.return_card import return_unopened
 from desk.reveal import reveal_face
@@ -15,6 +15,16 @@ class DeskRequestHandler(RequestHandler):
             return
         if self.command == 'POST' and path == '/load':
             card = load_card(db, self.read_fields(only_json=True))
+            self.send_json(200, read_card_status(db, card.card_id))
+            return
+        if self.command == 'POST' and path == '/close':
+            payload = self.read_fields(only_json=True)
+            card = close_card(db, payload.get('card_id'))
+            self.send_json(200, read_card_status(db, card.card_id))
+            return
+        if self.command == 'POST' and path == '/reopen':
+            payload = self.read_fields(only_json=True)
+            card = reopen_card(db, payload.get('card_id'))
             self.send_json(200, read_card_status(db, card.card_id))
             return
         if self.command == 'POST' and path == '/action':

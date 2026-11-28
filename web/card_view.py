@@ -8,7 +8,7 @@ from lesson.session import load_attempt
 
 CARD_LABELS = {
     'unissued': '未发卡', 'unknown': '已发卡，终局待查', 'open': '桌端卡可揭',
-    'revealed': '桌端已实揭', 'returned': '桌端已未揭交回',
+    'revealed': '桌端已实揭', 'returned': '桌端已未揭交回', 'closed': '桌端卡已封卷',
 }
 
 

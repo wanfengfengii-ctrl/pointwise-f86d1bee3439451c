@@ -7,6 +7,7 @@ from lesson.card_issue import find_issued_card
 from lesson.ledger import (ClueReceipt, bind_request, find_request, list_received_clues,
                            record_receipt, record_refusal, remaining_candidates)
 from lesson.session import load_attempt
+from review.reviewed_store import pending_submission
 
 
 @dataclass(frozen=True)
@@ -53,6 +54,8 @@ def request_clue(db, attempt_id, clue_id, request_id, desk_url):
             if prior is not None:
                 record_refusal(db, attempt_id, request_id, 'sealed')
             return ClueDecision('rejected', 'sealed')
+        if attempt.mode == 'reviewed' and prior is None and pending_submission(db, attempt_id) is not None:
+            raise DomainError('submission_pending', '交件待定期间暂不发放新的网页提示', 409)
         version = load_exercise(db, attempt.version_id)
         clue = version.find_clue(clue_id)
         if prior is None:

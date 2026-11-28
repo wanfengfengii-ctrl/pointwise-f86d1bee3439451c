@@ -23,6 +23,7 @@ class Transit:
     fields: dict | None
     hold: bool
     drop_reply: bool
+    fail_status: int | None = None
     arrived: Event = field(default_factory=Event)
     release: Event = field(default_factory=Event)
     forwarded: Event = field(default_factory=Event)
@@ -49,8 +50,8 @@ class DeskGate(BaseHTTPRequestHandler):
         server.RequestHandlerClass = DeskGate
 
     @staticmethod
-    def arm(server, method, path, *, fields=None, hold=False, drop_reply=False):
-        rule = Transit(method, path, fields, hold, drop_reply)
+    def arm(server, method, path, *, fields=None, hold=False, drop_reply=False, fail_status=None):
+        rule = Transit(method, path, fields, hold, drop_reply, fail_status)
         with server.gate_lock:
             if server.gate_rule is not None:
                 raise RuntimeError("已有尚未命中的链路规则")
@@ -81,6 +82,14 @@ class DeskGate(BaseHTTPRequestHandler):
                 rule = None
         if rule is not None:
             rule.arrived.set()
+            if rule.fail_status is not None:
+                self.send_response(rule.fail_status)
+                self.send_header("Content-Type", "application/json")
+                payload = b'{"error":"desk_unreachable"}'
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
             if rule.hold and not rule.release.wait(8):
                 self.send_error(504, "Test relay was not released")
                 return
@@ -150,6 +159,78 @@ class FrozenClassroomProbe(ClassroomTest):
         print("普通交回：卡况=" + returned.data["state"] + "，随后首揭=" + str(reveal.status))
 
 
+class ReviewedFlowProbe(ClassroomTest):
+    """真实 HTTP 请求演示：重审、失答核回、撤回胜出三条核对交件链路。"""
+
+    def setUp(self):
+        super().setUp()
+        DeskGate.install(self.link.server)
+
+    def _start_reviewed(self):
+        response = self.web_post("/start", {"version_id": self.sample, "mode": "reviewed"}, form=True)
+        self.assertEqual(response.status, 201, response.text)
+        return self.attribute(response, "attempt")
+
+    def _preview(self, attempt):
+        return self.web_post("/answer/preview", {"attempt_id": attempt, "fold_id": "A"})
+
+    def _confirm(self, attempt, preview_id, submission_id):
+        return self.web_post("/answer", {"attempt_id": attempt, "preview_id": preview_id,
+                                         "submission_id": submission_id})
+
+    def test_demo_review_lost_answer_and_withdraw(self):
+        # 链路一：实揭抢先 -> 重审 -> 重新确认签卷
+        attempt = self._start_reviewed()
+        self.arm_card(attempt, "paper")
+        self.clue(attempt, "diagonal", "w1")
+        preview = self._preview(attempt)
+        self.action("paper", "desk-yi", face="yi")
+        stale = self._confirm(attempt, preview.data["preview_id"], "sub-1")
+        self.assertEqual((stale.status, stale.data["error"]), (409, "review_required"))
+        print("重审：旧预览确认=" + str(stale.status) + " " + stale.data["error"]
+              + "，原揭面仍=" + self.desk_status("paper").data["origin_action_id"])
+        fresh = self._preview(attempt)
+        confirmed = self._confirm(attempt, fresh.data["preview_id"], "sub-2")
+        self.assertEqual(confirmed.data["state"], "confirmed")
+        report = self.report(attempt_id=attempt).data
+        print("重审后确认：state=" + confirmed.data["state"]
+              + "，复盘条目=" + str([(e["source"], e["reference"]) for e in report["entries"]]))
+
+        # 链路二：封卡失答 -> 待定 -> 重开后同号同参核回终局
+        second = self._start_reviewed()
+        self.arm_card(second, "paper-2")
+        preview_two = self._preview(second)
+        DeskGate.arm(self.link.server, "POST", "/close", drop_reply=True)
+        lost = self._confirm(second, preview_two.data["preview_id"], "sub-lost")
+        self.assertEqual((lost.status, lost.data["state"]), (202, "pending"))
+        print("失答：确认回包丢失，交件显示=" + lost.data["state"]
+              + "，桌端实际=" + self.desk_status("paper-2").data["state"])
+        self.restart_web()
+        recovered = self._confirm(second, preview_two.data["preview_id"], "sub-lost")
+        self.assertEqual(recovered.data["state"], "confirmed")
+        print("失答核回：同号同参续办 state=" + recovered.data["state"]
+              + "，答卷=" + recovered.data["answer_id"])
+
+        # 链路三：撤回胜出 -> 恢复领用与首揭，迟到确认只领回撤回
+        third = self._start_reviewed()
+        self.arm_card(third, "paper-3")
+        preview_three = self._preview(third)
+        DeskGate.arm(self.link.server, "POST", "/close", drop_reply=True)
+        pending = self._confirm(third, preview_three.data["preview_id"], "sub-w")
+        self.assertEqual(pending.data["state"], "pending")
+        withdrawn = self.web_post("/answer/withdraw", {"attempt_id": third,
+                                                       "submission_id": "sub-w"})
+        self.assertEqual(withdrawn.data["state"], "withdrawn")
+        self.assertEqual(self.desk_status("paper-3").data["state"], "open")
+        first = self.action("paper-3", "first-reveal", face="jia")
+        self.assertEqual(first.status, 200)
+        late = self._confirm(third, preview_three.data["preview_id"], "sub-w")
+        self.assertEqual(late.data["state"], "withdrawn")
+        print("撤回胜出：卡恢复=" + self.desk_status("paper-3").data["state"]
+              + "，原卡首揭=" + str(first.status)
+              + "，迟到确认只能领回=" + late.data["state"])
+
+
 def serve(host, port, directory):
     if host != "127.0.0.1":
         raise ValueError("课堂服务只监听 127.0.0.1")
@@ -172,6 +253,7 @@ def main():
     parser = argparse.ArgumentParser(description="纸艺课堂运行和链路对照")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("frozen")
+    commands.add_parser("reviewed")
     launch = commands.add_parser("serve")
     launch.add_argument("--host", default="127.0.0.1")
     launch.add_argument("--port", type=int, default=8765)
@@ -180,6 +262,9 @@ def main():
     if args.command == "serve":
         serve(args.host, args.port, args.data_dir)
         return 0
+    if args.command == "reviewed":
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(ReviewedFlowProbe)
+        return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(FrozenClassroomProbe)
     return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
 

@@ -6,6 +6,13 @@ import sqlite3
 from urllib.parse import parse_qsl, urlsplit
 
 
+_CONNECTION_PATHS = {}
+
+
+def connection_path(connection):
+    return _CONNECTION_PATHS.get(id(connection))
+
+
 class DomainError(ValueError):
     def __init__(self, code, message, status=400):
         super().__init__(message)
@@ -35,11 +42,13 @@ def json_text(value):
 def database(path):
     connection = sqlite3.connect(path, isolation_level=None, timeout=5)
     connection.row_factory = sqlite3.Row
+    _CONNECTION_PATHS[id(connection)] = path
     try:
         connection.execute('PRAGMA foreign_keys = ON')
         yield connection
     finally:
         connection.close()
+        _CONNECTION_PATHS.pop(id(connection), None)
 
 
 @contextmanager

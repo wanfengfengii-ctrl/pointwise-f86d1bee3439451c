@@ -26,8 +26,30 @@ def initialize_cards(db):
         origin_action_id TEXT,
         CHECK((state = 'open' AND face IS NULL AND origin_action_id IS NULL)
            OR (state = 'revealed' AND face IS NOT NULL AND origin_action_id IS NOT NULL)
-           OR (state = 'returned' AND face IS NULL AND origin_action_id IS NOT NULL))
+           OR (state = 'returned' AND face IS NULL AND origin_action_id IS NOT NULL)
+           OR (state = 'closed' AND face IS NULL AND origin_action_id IS NULL))
     )''')
+    row = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='desk_cards'").fetchone()
+    if row is not None and "state = 'closed'" not in row['sql']:
+        db.execute('ALTER TABLE desk_cards RENAME TO desk_cards_legacy')
+        db.execute('''CREATE TABLE desk_cards (
+            card_id TEXT PRIMARY KEY,
+            attempt_id TEXT NOT NULL UNIQUE,
+            version_id TEXT NOT NULL,
+            faces TEXT NOT NULL,
+            state TEXT NOT NULL DEFAULT 'open',
+            face TEXT,
+            origin_action_id TEXT,
+            CHECK((state = 'open' AND face IS NULL AND origin_action_id IS NULL)
+               OR (state = 'revealed' AND face IS NOT NULL AND origin_action_id IS NOT NULL)
+               OR (state = 'returned' AND face IS NULL AND origin_action_id IS NOT NULL)
+               OR (state = 'closed' AND face IS NULL AND origin_action_id IS NULL))
+        )''')
+        db.execute('''INSERT INTO desk_cards(card_id, attempt_id, version_id, faces, state, face,
+                                             origin_action_id)
+                      SELECT card_id, attempt_id, version_id, faces, state, face, origin_action_id
+                      FROM desk_cards_legacy''')
+        db.execute('DROP TABLE desk_cards_legacy')
 
 
 def _from_row(row):
@@ -88,3 +110,28 @@ def set_terminal(db, card, state, face, action_id):
     if updated.rowcount != 1:
         raise DomainError('card_closed', '卡片已有终局', 409)
     return get_card(db, card.card_id)
+
+
+def close_card(db, card_id):
+    """核对交件确认胜出时封卡：不产生揭面或交回动作，可幂等重办。"""
+    with write_transaction(db):
+        card = get_card(db, card_id)
+        if card.state == 'closed':
+            return card
+        if card.state != 'open':
+            raise DomainError('card_closed', '卡片已有终局，不能封卡', 409)
+        updated = db.execute('''UPDATE desk_cards SET state = 'closed'
+                                WHERE card_id = ? AND state = 'open' ''', (card_id,))
+        if updated.rowcount != 1:
+            raise DomainError('card_closed', '卡片已有终局，不能封卡', 409)
+        return get_card(db, card_id)
+
+
+def reopen_card(db, card_id):
+    """撤回胜出后恢复未揭卡：仅封卷态可回到可揭；已实揭或已交回保持原事实。"""
+    with write_transaction(db):
+        card = get_card(db, card_id)
+        if card.state == 'closed':
+            db.execute("UPDATE desk_cards SET state = 'open' WHERE card_id = ? AND state = 'closed'",
+                       (card_id,))
+        return get_card(db, card_id)

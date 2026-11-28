@@ -1,11 +1,11 @@
 from dataclasses import dataclass
-from http.client import HTTPException
+from http.client import HTTPException, RemoteDisconnected
 import json
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
-from urllib.request import ProxyHandler, build_opener
+from urllib.request import ProxyHandler, Request, build_opener
 
-from common import DomainError, identifier
+from common import DomainError, identifier, json_text
 
 
 @dataclass(frozen=True)
@@ -14,7 +14,6 @@ class CardEvidence:
     face: str | None = None
     origin_action_id: str | None = None
     detail: str | None = None
-
 
 def initialize_evidence(db):
     db.execute('''CREATE TABLE IF NOT EXISTS confirmed_cards (
@@ -44,6 +43,8 @@ def _verify_status(card, status):
         return CardEvidence('unknown', detail='invalid_status')
     if state == 'open' and face is None and clue is None and origin is None:
         return CardEvidence('open')
+    if state == 'closed' and face is None and clue is None and origin is None:
+        return CardEvidence('closed')
     try:
         origin = identifier(origin, '原动作号')
     except DomainError:
@@ -65,12 +66,13 @@ def remember_terminal(db, card, evidence):
     return _known_terminal(db, card)
 
 
-def read_card_evidence(db, card, desk_url):
+def read_card_evidence(db, card, desk_url, use_cache=True):
     if card is None:
         return CardEvidence('unissued')
-    known = _known_terminal(db, card)
-    if known is not None:
-        return known
+    if use_cache:
+        known = _known_terminal(db, card)
+        if known is not None:
+            return known
     address = f"{desk_url}/status?{urlencode({'card_id': card.card_id})}"
     try:
         opener = build_opener(ProxyHandler({}))
@@ -80,7 +82,7 @@ def read_card_evidence(db, card, desk_url):
         detail = 'missing' if error.code == 404 else 'unreachable'
         error.close()
         return CardEvidence('unknown', detail=detail)
-    except (URLError, OSError, HTTPException):
+    except (URLError, OSError, HTTPException, RemoteDisconnected):
         return CardEvidence('unknown', detail='unreachable')
     except (UnicodeDecodeError, ValueError):
         return CardEvidence('unknown', detail='invalid_status')
@@ -88,3 +90,33 @@ def read_card_evidence(db, card, desk_url):
     if evidence.state in ('revealed', 'returned'):
         return remember_terminal(db, card, evidence)
     return evidence
+
+
+def close_card_on_desk(card, desk_url):
+    """请桌端封卡并核回终局；失败由调用方按失答或重审处理。"""
+    return _post_card_action(card, desk_url, '/close')
+
+
+def reopen_card_on_desk(card, desk_url):
+    """撤回胜出后请桌端恢复未揭卡；失败不影响撤回终局。"""
+    return _post_card_action(card, desk_url, '/reopen')
+
+
+def _post_card_action(card, desk_url, path):
+    address = f'{desk_url}{path}'
+    try:
+        opener = build_opener(ProxyHandler({}))
+        request = Request(
+            address, data=json_text({'card_id': card.card_id}).encode('utf-8'),
+            headers={'Content-Type': 'application/json'}, method='POST')
+        with opener.open(request, timeout=0.5) as response:
+            status = json.loads(response.read(65537))
+    except HTTPError as error:
+        detail = 'missing' if error.code == 404 else 'unreachable'
+        error.close()
+        return CardEvidence('unknown', detail=detail)
+    except (URLError, OSError, HTTPException, RemoteDisconnected):
+        return CardEvidence('unknown', detail='unreachable')
+    except (UnicodeDecodeError, ValueError):
+        return CardEvidence('unknown', detail='invalid_status')
+    return _verify_status(card, status)

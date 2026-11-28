@@ -10,21 +10,28 @@ from common import DomainError, RequestHandler, database, esc
 from lesson.card_evidence import initialize_evidence
 from lesson.card_issue import initialize_issues, issue_card
 from lesson.ledger import initialize_ledger
-from lesson.session import initialize_attempts
+from lesson.session import initialize_attempts, load_attempt
 from review.report import initialize_reports, read_report
+from review.reviewed_store import initialize_reviewed
 from web.answer_form import submit_answer_form
 from web.card_view import read_card_view
 from web.clue_form import submit_clue_form
+from web.reviewed_form import confirm_form, preview_form, status_form, withdraw_form
 from web.work_sheet import read_work_sheet, render_work_sheet, start_work_sheet
 
 
 SAMPLE = Path(__file__).resolve().parents[1] / 'samples' / 'corner.json'
+
+REVIEWED_POSTS = ('/answer/preview', '/answer/status', '/answer/withdraw')
 
 
 def _home(sample_version):
     return f'''<main><h1>半日折角课</h1>
 <section><h2>学员开练</h2><form method="post" action="/start">
 <label>冻结版号 <input name="version_id" required value="{esc(sample_version or '')}"></label>
+<label>练习模式
+<select name="mode"><option value="normal">普通练习</option>
+<option value="reviewed">核对交件</option></select></label>
 <button>打开工作页</button></form></section>
 <section><h2>导师发布校样</h2><form method="post" action="/publish">
 <label>校样 JSON <textarea name="draft" rows="8" required></textarea></label>
@@ -57,10 +64,12 @@ def _report_html(report):
 
 
 class WebRequestHandler(RequestHandler):
+    def wants_json(self):
+        return (self.command == 'POST' and self.headers.get_content_type() == 'application/json'
+                or self.headers.get('Accept') == 'application/json')
+
     def send_problem(self, error):
-        if self.command == 'POST' and self.headers.get_content_type() == 'application/json':
-            return super().send_problem(error)
-        if self.headers.get('Accept') == 'application/json':
+        if self.wants_json():
             return super().send_problem(error)
         self.send_html(error.status, '课堂请求未办成',
                        f'<main data-error="{esc(error.code)}"><h1>请求未办成</h1><p>{esc(error)}</p></main>')
@@ -78,14 +87,43 @@ class WebRequestHandler(RequestHandler):
                 card, evidence = read_card_view(db, attempt_id, desk_url)
                 sheet = read_work_sheet(db, attempt_id)
                 return self.send_html(200, '桌端提示卡', render_work_sheet(sheet, card=card, evidence=evidence))
+            if path == '/answer/status':
+                payload = {'attempt_id': query.get('attempt_id'),
+                           'submission_id': query.get('submission_id')}
+                panel = status_form(db, payload)
+                if panel.error is not None:
+                    raise DomainError(panel.error, panel.message, panel.status)
+                return self._reviewed_reply(db, panel, desk_url)
             if path == '/report':
                 report = read_report(db, attempt_id=query.get('attempt_id'), report_id=query.get('report_id'))
                 if self.headers.get('Accept') == 'application/json':
                     return self.send_json(200, report.document())
                 return self.send_html(200, '教学复盘', _report_html(report))
-        if self.command == 'POST' and path in ('/publish', '/start', '/issue', '/clue', '/answer'):
-            return self._post(db, path, self.read_fields(), desk_url)
+        if self.command == 'POST':
+            if path in ('/publish', '/start', '/issue', '/clue', '/answer') or path in REVIEWED_POSTS:
+                return self._post(db, path, self.read_fields(), desk_url)
         raise DomainError('unknown_route', '课堂没有该接口', 404)
+
+    def _reviewed_reply(self, db, panel, desk_url):
+        if self.wants_json():
+            if panel.error is not None:
+                raise DomainError(panel.error, panel.message, panel.status)
+            if panel.result is not None:
+                if 'result' in panel.result and hasattr(panel.result['result'], 'document'):
+                    return self.send_json(panel.status, panel.result['result'].document())
+                if 'preview' in panel.result:
+                    preview = panel.result['preview']
+                    if preview.preview_id is None:
+                        return self.send_json(panel.status, {'state': 'pending',
+                                                              'fold_id': preview.fold_id,
+                                                              'message': panel.message})
+                    return self.send_json(panel.status, {
+                        'preview_id': preview.preview_id, 'fold_id': preview.fold_id,
+                        'card_state': preview.card_state,
+                        'entries': [entry.__dict__ for entry in preview.entries]})
+            return self.send_json(panel.status, {'state': panel.state, 'message': panel.message})
+        sheet = read_work_sheet(db, panel.attempt_id)
+        return self.send_html(panel.status, '核对交件', render_work_sheet(sheet, reviewed=panel))
 
     def _post(self, db, path, payload, desk_url):
         form_input = self.headers.get_content_type() == 'application/x-www-form-urlencoded'
@@ -98,7 +136,8 @@ class WebRequestHandler(RequestHandler):
             result = publish_exercise(db, payload)
             return self.send_json(201, result.document())
         if path == '/start':
-            sheet = start_work_sheet(db, payload.get('version_id'))
+            mode = payload.get('mode') or 'normal'
+            sheet = start_work_sheet(db, payload.get('version_id'), mode)
             return self.send_html(201, '折法练习', render_work_sheet(sheet))
         attempt_id = payload.get('attempt_id')
         if path == '/issue':
@@ -109,9 +148,30 @@ class WebRequestHandler(RequestHandler):
             form = submit_clue_form(db, payload, desk_url)
             sheet = read_work_sheet(db, attempt_id)
             return self.send_html(form.status, '网页提示', render_work_sheet(sheet, form=form))
-        answer = submit_answer_form(db, payload, desk_url)
-        sheet = read_work_sheet(db, attempt_id)
-        return self.send_html(201, '练习交件', render_work_sheet(sheet, answer=answer))
+        if path in REVIEWED_POSTS:
+            if path == '/answer/preview':
+                panel = preview_form(db, payload, desk_url)
+            elif path == '/answer/status':
+                panel = status_form(db, payload)
+            else:
+                panel = withdraw_form(db, payload, desk_url)
+            return self._reviewed_reply(db, panel, desk_url)
+        if path == '/answer':
+            if self._is_reviewed(db, payload) and 'preview_id' not in payload:
+                raise DomainError('review_mode_required', '核对交件请走预览确认流程', 409)
+            if 'preview_id' in payload:
+                panel = confirm_form(db, payload, desk_url)
+                return self._reviewed_reply(db, panel, desk_url)
+            answer = submit_answer_form(db, payload, desk_url)
+            sheet = read_work_sheet(db, attempt_id)
+            return self.send_html(201, '练习交件', render_work_sheet(sheet, answer=answer))
+
+    @staticmethod
+    def _is_reviewed(db, payload):
+        try:
+            return load_attempt(db, payload.get('attempt_id')).mode == 'reviewed'
+        except DomainError:
+            return False
 
 
 def serve_web(db_path, port=8765, desk_url='http://127.0.0.1:8766', sample_path=SAMPLE):
@@ -126,6 +186,7 @@ def serve_web(db_path, port=8765, desk_url='http://127.0.0.1:8766', sample_path=
         initialize_evidence(db)
         initialize_ledger(db)
         initialize_reports(db)
+        initialize_reviewed(db)
         sample_version = None
         if sample_path is not None:
             sample = json.loads(Path(sample_path).read_text(encoding='utf-8'))
