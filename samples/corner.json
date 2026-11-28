@@ -1,0 +1,18 @@
+{
+  "import_key": "qingqiao-corner-v1",
+  "draft": {
+    "correct_fold": "A",
+    "folds": [
+      {"fold_id": "A", "lines": {"left": "in", "right": "in", "diagonal": "first", "center": "aligned"}},
+      {"fold_id": "B", "lines": {"left": "in", "right": "out", "diagonal": "first", "center": "offset"}},
+      {"fold_id": "C", "lines": {"left": "out", "right": "in", "diagonal": "first", "center": "offset"}},
+      {"fold_id": "D", "lines": {"left": "out", "right": "out", "diagonal": "later", "center": "aligned"}}
+    ],
+    "clues": [
+      {"clue_id": "left", "label": "左角折向", "body": "左角向内折", "conditions": [{"line": "left", "value": "in"}]},
+      {"clue_id": "right", "label": "右角折向", "body": "右角向内折", "conditions": [{"line": "right", "value": "in"}]},
+      {"clue_id": "diagonal", "label": "对角线顺序", "body": "先沿对角线折", "conditions": [{"line": "diagonal", "value": "first"}]},
+      {"clue_id": "center", "label": "中线位置", "body": "让中线完全对齐", "conditions": [{"line": "center", "value": "aligned"}]}
+    ]
+  }
+}
